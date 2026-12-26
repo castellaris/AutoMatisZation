@@ -191,7 +191,7 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
         ttl = True
 
     had_photo = bool(msg.photo)
-    media_status = "saved" if media_blob else "none"
+    media_status = (prev[6] if prev else None) or ("saved" if media_blob else "none")
     if had_photo and media_blob is None:
         try:
             tg_file = await context.bot.get_file(msg.photo[-1].file_id)
@@ -229,6 +229,7 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
                 updated_at = excluded.updated_at,
                 media_status = CASE
                     WHEN excluded.media_blob IS NOT NULL THEN 'saved'
+                    WHEN excluded.media_status = 'ttl_expired' THEN 'ttl_expired'
                     ELSE snapshots.media_status
                 END
         """, (
@@ -537,8 +538,9 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                FROM events ORDER BY id DESC LIMIT 20"""
         ).fetchall()
         snap_cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
+        ev_cnt = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     if not rows:
-        await update.message.reply_text(f"История в SQLite пуста (snapshots: {snap_cnt}).")
+        await update.message.reply_text(f"История в SQLite пуста (snapshots: {snap_cnt}, events: {ev_cnt}).")
         return
     lines = [
         f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}{' 🖼' if has_img else f' [{status}]' if status == 'ttl_expired' else ''} | {chat} | {who}: {text}"
@@ -609,10 +611,11 @@ async def auto_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def secretary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Режим секретаря: ваши команды, автоответы и учёт медиа/TTL."""
     msg = update.business_message
+    raw_keys = sorted(update.to_dict().keys()) if hasattr(update, "to_dict") else []
     log_console(
         f"BUSINESS_MESSAGE chat={msg.chat.id} msg={msg.message_id} "
         f"from={msg.from_user.id if msg.from_user else None} "
-        f"photo={bool(msg.photo)} text={bool(msg.text or msg.caption)}"
+        f"photo={bool(msg.photo)} text={bool(msg.text or msg.caption)} keys={raw_keys}"
     )
     await cache_msg(msg, context, record_media_event=True)
     conn = await context.bot.get_business_connection(msg.business_connection_id)
@@ -684,15 +687,16 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not deleted:
         return
     chat = deleted.chat.full_name or deleted.chat.title or str(deleted.chat.id)
+    raw_keys = sorted(update.to_dict().keys()) if hasattr(update, "to_dict") else []
     log_console(
         f"DELETED_BUSINESS_MESSAGES chat={chat!r} conn={deleted.business_connection_id} "
-        f"ids={list(deleted.message_ids)}"
+        f"ids={list(deleted.message_ids)} keys={raw_keys}"
     )
     for mid in deleted.message_ids:
         snap = pop_snapshot(deleted.business_connection_id, deleted.chat.id, mid)
         if not snap:
-            log_console(f"DEL #{mid}: нет в snapshots (возможно, истекло TTL до кэширования)")
-            push_event("DEL", chat, "?", f"#{mid} (нет в SQLite / возможно TTL)", ttl=True, media_status="ttl_expired")
+            log_console(f"DEL #{mid}: нет в snapshots (TTL_MISS — возможно, истекло до кэширования)")
+            push_event("TTL_MISS", chat, "?", f"#{mid} (нет в SQLite / возможно TTL)", ttl=True, media_status="ttl_expired")
             await notify_owner(
                 context,
                 f"🗑 Удалено #{mid} в «{chat}»\n"
