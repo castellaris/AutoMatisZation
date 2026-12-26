@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 import urllib.request
@@ -11,12 +12,29 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 
-from telegram import ChatAdministratorRights, InputFile, Update
+from telegram import InputFile, Update
 from telegram.error import TelegramError
-from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, Defaults,
-                          ContextTypes, MessageHandler, TypeHandler, filters)
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    CommandHandler,
+    ContextTypes,
+    Defaults,
+    MessageHandler,
+    TypeHandler,
+    filters,
+)
 
-TOKEN = os.environ["BOT_TOKEN"]  # токен задаётся в настройках, не в коде
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not TOKEN:
+    print(
+        "[ERROR] Не задана переменная окружения BOT_TOKEN. "
+        "Добавьте её в Render -> Environment Variables и перезапустите сервис.",
+        file=sys.stderr,
+        flush=True,
+    )
+    sys.exit(1)
+
 OWNER_ID = int(os.getenv("OWNER_ID", "8671416821"))
 TZ = timezone(timedelta(hours=5))
 DB_FILE = Path(__file__).with_name("bot_data.db")
@@ -73,8 +91,13 @@ db.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_updated_at ON snapshots (up
 db.execute("CREATE INDEX IF NOT EXISTS idx_events_id_desc ON events (id DESC)")
 db.commit()
 
-data = {"replies": {"привет": "Здравствуйте! Чем помочь?"}, "users": [], "daily": [],
-        "members": {}, "muted": {}}
+data = {
+    "replies": {"привет": "Здравствуйте! Чем помочь?"},
+    "users": [],
+    "daily": [],
+    "members": {},
+    "muted": {},
+}
 row = db.execute("SELECT v FROM kv WHERE k = 'data'").fetchone()
 if row:
     try:
@@ -104,7 +127,9 @@ def has_ttl(msg) -> bool:
             continue
         for attr in ("model_extra", "api_kwargs"):
             bag = getattr(obj, attr, None)
-            if isinstance(bag, dict) and any(bag.get(k) for k in ("ttl_seconds", "view_once", "is_ephemeral")):
+            if isinstance(bag, dict) and any(
+                bag.get(k) for k in ("ttl_seconds", "view_once", "is_ephemeral")
+            ):
                 return True
     return bool(getattr(msg, "has_media_spoiler", False))
 
@@ -113,12 +138,15 @@ def trim_snapshots():
     with db_lock:
         cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
         if cnt > MAX_SNAP:
-            db.execute("""
+            db.execute(
+                """
                 DELETE FROM snapshots
                 WHERE rowid IN (
                     SELECT rowid FROM snapshots ORDER BY updated_at ASC, rowid ASC LIMIT ?
                 )
-            """, (cnt - MAX_SNAP,))
+                """,
+                (cnt - MAX_SNAP,),
+            )
             db.commit()
 
 
@@ -207,13 +235,18 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
             log_console(f"ФОТО ИСТЕКЛО/НЕДОСТУПНО {conn_id}:{msg.chat.id}#{msg.message_id}: {e}")
 
     user = msg.from_user
-    who = f"{user.full_name} (@{user.username})" if user and user.username else (user.full_name if user else "Неизвестно")
+    who = (
+        f"{user.full_name} (@{user.username})"
+        if user and user.username
+        else (user.full_name if user else "Неизвестно")
+    )
     chat = msg.chat.title or msg.chat.full_name or str(msg.chat.id)
     text = msg.text or msg.caption or ""
     now_iso = datetime.now(TZ).isoformat(timespec="seconds")
 
     with db_lock:
-        db.execute("""
+        db.execute(
+            """
             INSERT INTO snapshots(
                 conn_id, chat_id, message_id, chat, who, text,
                 media_blob, media_mime, ttl, updated_at, media_status
@@ -232,10 +265,21 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
                     WHEN excluded.media_status = 'ttl_expired' THEN 'ttl_expired'
                     ELSE snapshots.media_status
                 END
-        """, (
-            conn_id, msg.chat.id, msg.message_id, chat, who, text,
-            media_blob, media_mime, int(ttl), now_iso, media_status,
-        ))
+            """,
+            (
+                conn_id,
+                msg.chat.id,
+                msg.message_id,
+                chat,
+                who,
+                text,
+                media_blob,
+                media_mime,
+                int(ttl),
+                now_iso,
+                media_status,
+            ),
+        )
         db.commit()
     trim_snapshots()
 
@@ -248,11 +292,14 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
     if record_media_event and (had_photo or ttl):
         note = text or (
             "[самоуничтожающееся фото истекло/не отдано API]"
-            if media_status == "ttl_expired" else "[фото]"
+            if media_status == "ttl_expired"
+            else "[фото]"
         )
         push_event(
             "TTL" if ttl else "PHOTO",
-            chat, who, note,
+            chat,
+            who,
+            note,
             ttl=ttl,
             media_blob=media_blob,
             media_status=media_status,
@@ -266,7 +313,9 @@ async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str, media_blob
         if media_blob:
             bio = BytesIO(media_blob)
             bio.name = "snapshot.jpg"
-            await context.bot.send_photo(OWNER_ID, InputFile(bio, filename="snapshot.jpg"), caption=text[:1024])
+            await context.bot.send_photo(
+                OWNER_ID, InputFile(bio, filename="snapshot.jpg"), caption=text[:1024]
+            )
         else:
             await context.bot.send_message(OWNER_ID, text[:4000])
     except TelegramError as e:
@@ -287,7 +336,7 @@ async def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if user.id == OWNER_ID or chat.type == "private":
         return True
     sender = update.effective_message.sender_chat
-    if sender and sender.id == chat.id:  # анонимный админ
+    if sender and sender.id == chat.id:
         return True
     member = await context.bot.get_chat_member(chat.id, user.id)
     return member.status in ("administrator", "creator")
@@ -307,9 +356,11 @@ async def delete_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def clean(func):
     """Сначала удаляет команду, затем выполняет её."""
+
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await delete_message(update, context)
         await func(update, context)
+
     return wrapper
 
 
@@ -321,8 +372,10 @@ async def mute_animation(update: Update, context: ContextTypes.DEFAULT_TYPE, mut
     msg = update.effective_message
     try:
         sent = await context.bot.send_message(
-            update.effective_chat.id, frames[0],
-            business_connection_id=msg.business_connection_id)
+            update.effective_chat.id,
+            frames[0],
+            business_connection_id=msg.business_connection_id,
+        )
         for frame in frames[1:]:
             await asyncio.sleep(0.7)
             await sent.edit_text(frame)
@@ -373,8 +426,10 @@ async def moderation(update: Update, context: ContextTypes.DEFAULT_TYPE):
         target = reply.from_user.id
     elif args_text(update):
         name = args_text(update).lstrip("@").casefold()
-        target = next((int(i) for i, n in data["members"].get(cid, {}).items()
-                       if n.casefold() == name), None)
+        target = next(
+            (int(i) for i, n in data["members"].get(cid, {}).items() if n.casefold() == name),
+            None,
+        )
     if not target:
         await msg.reply_text("Ответьте командой на сообщение или укажите @username того, кто уже писал.")
         return
@@ -406,8 +461,10 @@ async def animate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif mode == "rtl":
         frames = [text[-i:] for i in range(1, n + 1)]
     else:
-        frames = [text if 2 * i >= n else f"{text[:i]} … {text[-i:]}"
-                  for i in range(1, (n + 1) // 2 + 1)]
+        frames = [
+            text if 2 * i >= n else f"{text[:i]} … {text[-i:]}"
+            for i in range(1, (n + 1) // 2 + 1)
+        ]
     sent, last = None, ""
     try:
         for frame in (f.strip() for f in frames):
@@ -438,8 +495,10 @@ async def repeat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         for _ in range(count):
             await context.bot.send_message(
-                update.effective_chat.id, text,
-                business_connection_id=update.effective_message.business_connection_id)
+                update.effective_chat.id,
+                text,
+                business_connection_id=update.effective_message.business_connection_id,
+            )
             await asyncio.sleep(1.5)
     except TelegramError as e:
         log_console(f"Повтор прерван: {e}")
@@ -454,7 +513,9 @@ async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not names:
         await update.message.reply_text("Пока никого не знаю: участники должны написать в чат.")
     for i in range(0, len(names), 5):
-        await update.effective_chat.send_message(f"{args_text(update)[:500]}\n{' '.join(names[i:i + 5])}")
+        await update.effective_chat.send_message(
+            f"{args_text(update)[:500]}\n{' '.join(names[i:i + 5])}"
+        )
         await asyncio.sleep(1.5)
 
 
@@ -492,7 +553,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/mute, /unmute @username (или ответом)\n/log – что удалено мутом\n"
         "/history [photo <id>] – история и фото из SQLite\n"
         "/all текст – отметить участников\n/remind 10 текст\n/stop – отписаться\n\n"
-        "Владельцу: /add слово | ответ, /del, /list, /send, /daily 09:00 текст, /cleardaily")
+        "Владельцу: /add слово | ответ, /del, /list, /send, /daily 09:00 текст, /cleardaily"
+    )
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -540,10 +602,14 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         snap_cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
         ev_cnt = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     if not rows:
-        await update.message.reply_text(f"История в SQLite пуста (snapshots: {snap_cnt}, events: {ev_cnt}).")
+        await update.message.reply_text(
+            f"История в SQLite пуста (snapshots: {snap_cnt}, events: {ev_cnt})."
+        )
         return
     lines = [
-        f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}{' 🖼' if has_img else f' [{status}]' if status == 'ttl_expired' else ''} | {chat} | {who}: {text}"
+        f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}"
+        f"{' 🖼' if has_img else f' [{status}]' if status == 'ttl_expired' else ''}"
+        f" | {chat} | {who}: {text}"
         for eid, ts, kind, chat, who, text, ttl, has_img, status in reversed(rows)
     ]
     await update.message.reply_text(("\n".join(lines) + "\n\nФото: /history photo <id>")[:4000])
@@ -674,10 +740,19 @@ async def edited(update: Update, context: ContextTypes.DEFAULT_TYPE):
     who = msg.from_user.full_name if msg.from_user else (prev[1] if prev else "Неизвестно")
     old_blob = prev[3] if prev else None
     old_status = prev[6] if prev else "none"
-    push_event("EDIT", chat, who, f"{old_text} -> {new_text}", ttl=ttl, media_blob=old_blob, media_status=old_status)
+    push_event(
+        "EDIT",
+        chat,
+        who,
+        f"{old_text} -> {new_text}",
+        ttl=ttl,
+        media_blob=old_blob,
+        media_status=old_status,
+    )
     await notify_owner(
         context,
-        f"✏️ Исправлено в «{chat}»{' 🔥 [TTL]' if ttl else ''}\nОт: {who}\nБыло: {old_text}\nСтало: {new_text}",
+        f"✏️ Исправлено в «{chat}»{' 🔥 [TTL]' if ttl else ''}\n"
+        f"От: {who}\nБыло: {old_text}\nСтало: {new_text}",
         old_blob,
     )
 
@@ -696,7 +771,14 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
         snap = pop_snapshot(deleted.business_connection_id, deleted.chat.id, mid)
         if not snap:
             log_console(f"DEL #{mid}: нет в snapshots (TTL_MISS — возможно, истекло до кэширования)")
-            push_event("TTL_MISS", chat, "?", f"#{mid} (нет в SQLite / возможно TTL)", ttl=True, media_status="ttl_expired")
+            push_event(
+                "TTL_MISS",
+                chat,
+                "?",
+                f"#{mid} (нет в SQLite / возможно TTL)",
+                ttl=True,
+                media_status="ttl_expired",
+            )
             await notify_owner(
                 context,
                 f"🗑 Удалено #{mid} в «{chat}»\n"
@@ -719,7 +801,8 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
         push_event("DEL", chat, who, shown_text, ttl=ttl_flag, media_blob=media_blob, media_status=status)
         ttl_line = (
             "\n🔥 Эффект автоудаления (TTL): файл восстановить невозможно"
-            if (ttl_flag and not media_blob) else ""
+            if (ttl_flag and not media_blob)
+            else ""
         )
         await notify_owner(
             context,
@@ -738,19 +821,21 @@ async def check_setup(app: Application):
         snap_cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
         ev_cnt = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     log_console(f"SQLite: {DB_FILE.resolve()} (snapshots={snap_cnt}, events={ev_cnt})")
-    await app.bot.set_my_default_administrator_rights(ChatAdministratorRights(
-        is_anonymous=False, can_manage_chat=True, can_delete_messages=True,
-        can_manage_video_chats=False, can_restrict_members=False, can_promote_members=False,
-        can_change_info=False, can_invite_users=False, can_post_stories=False,
-        can_edit_stories=False, can_delete_stories=False))
     me = await app.bot.get_me()
-    print(f"Бот @{me.username}")
-    print(f"Secretary Mode: {'включён' if me.can_connect_to_business else 'ВЫКЛЮЧЕН (включите в @BotFather)'}")
-    print(f"Group Privacy: {'отключён' if me.can_read_all_group_messages else 'ВКЛЮЧЁН (/setprivacy → Disable)'}")
+    print(f"Бот @{me.username}", flush=True)
+    print(
+        f"Secretary Mode: {'включён' if me.can_connect_to_business else 'ВЫКЛЮЧЕН (включите в @BotFather)'}",
+        flush=True,
+    )
+    print(
+        f"Group Privacy: {'отключён' if me.can_read_all_group_messages else 'ВКЛЮЧЁН (Bot Settings -> Group Privacy)'}",
+        flush=True,
+    )
 
 
 class Health(BaseHTTPRequestHandler):
     """Ответ для Render: веб-сервис обязан слушать порт."""
+
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
@@ -789,15 +874,31 @@ def keep_awake():
 def main():
     start_web()
     keep_awake()
-    app = Application.builder().token(TOKEN).post_init(check_setup).defaults(Defaults(do_quote=False)).build()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(check_setup)
+        .defaults(Defaults(do_quote=False))
+        .build()
+    )
     app.add_error_handler(on_error)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL, watch), group=-1)
     new = filters.UpdateType.MESSAGE
-    for names, func in ((["start"], start), (["stop"], stop), (["myid"], myid), (["history"], history_cmd),
-                        (["remind"], remind), (["mute", "unmute", "log"], moderation),
-                        (["add", "del", "list", "send", "daily", "cleardaily"], owner)):
+    for names, func in (
+        (["start"], start),
+        (["stop"], stop),
+        (["myid"], myid),
+        (["history"], history_cmd),
+        (["remind"], remind),
+        (["mute", "unmute", "log"], moderation),
+        (["add", "del", "list", "send", "daily", "cleardaily"], owner),
+    ):
         app.add_handler(CommandHandler(names, clean(func), filters=new))
-    for names, func in ((["ltr", "rtl", "both"], animate), (["repeat"], repeat), (["all"], tag_all)):
+    for names, func in (
+        (["ltr", "rtl", "both"], animate),
+        (["repeat"], repeat),
+        (["all"], tag_all),
+    ):
         app.add_handler(CommandHandler(names, clean(func), filters=new, block=False))
     app.add_handler(MessageHandler(new & filters.TEXT & ~filters.COMMAND, auto_reply))
     app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, edited))
@@ -808,7 +909,7 @@ def main():
     for item in data["daily"]:
         schedule_daily(app, item)
     log_console("Бот запущен")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1, drop_pending_updates=False)
 
 
 if __name__ == "__main__":
