@@ -24,6 +24,7 @@ MAX_REPEAT, MAX_ANIM, MAX_SNAP = 20, 40, 2000
 
 db = sqlite3.connect(DB_FILE, check_same_thread=False)
 db_lock = threading.Lock()
+db.execute("PRAGMA journal_mode = WAL")
 db.execute("""
 CREATE TABLE IF NOT EXISTS kv (
     k TEXT PRIMARY KEY,
@@ -32,34 +33,44 @@ CREATE TABLE IF NOT EXISTS kv (
 """)
 db.execute("""
 CREATE TABLE IF NOT EXISTS snapshots (
-    conn_id    TEXT    NOT NULL,
-    chat_id    INTEGER NOT NULL,
-    message_id INTEGER NOT NULL,
-    chat       TEXT    NOT NULL,
-    who        TEXT    NOT NULL,
-    text       TEXT    NOT NULL,
-    media_blob BLOB,
-    media_mime TEXT,
-    ttl        INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT    NOT NULL,
+    conn_id      TEXT    NOT NULL,
+    chat_id      INTEGER NOT NULL,
+    message_id   INTEGER NOT NULL,
+    chat         TEXT    NOT NULL,
+    who          TEXT    NOT NULL,
+    text         TEXT    NOT NULL,
+    media_blob   BLOB,
+    media_mime   TEXT,
+    ttl          INTEGER NOT NULL DEFAULT 0,
+    updated_at   TEXT    NOT NULL,
+    media_status TEXT    NOT NULL DEFAULT 'none',
     PRIMARY KEY (conn_id, chat_id, message_id)
 )
 """)
 db.execute("""
 CREATE TABLE IF NOT EXISTS events (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts         TEXT    NOT NULL,
-    kind       TEXT    NOT NULL,
-    chat       TEXT    NOT NULL,
-    who        TEXT    NOT NULL,
-    text       TEXT    NOT NULL,
-    ttl        INTEGER NOT NULL DEFAULT 0,
-    media_blob BLOB
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts           TEXT    NOT NULL,
+    kind         TEXT    NOT NULL,
+    chat         TEXT    NOT NULL,
+    who          TEXT    NOT NULL,
+    text         TEXT    NOT NULL,
+    ttl          INTEGER NOT NULL DEFAULT 0,
+    media_blob   BLOB,
+    media_status TEXT    NOT NULL DEFAULT 'none'
 )
 """)
-cols = {r[1] for r in db.execute("PRAGMA table_info(events)").fetchall()}
-if "media_blob" not in cols:
-    db.execute("ALTER TABLE events ADD COLUMN media_blob BLOB")
+for table, col_def in (
+    ("events", "media_blob BLOB"),
+    ("snapshots", "media_status TEXT NOT NULL DEFAULT 'none'"),
+    ("events", "media_status TEXT NOT NULL DEFAULT 'none'"),
+):
+    cols = {r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()}
+    col_name = col_def.split()[0]
+    if col_name not in cols:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {col_def}")
+db.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_updated_at ON snapshots (updated_at)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_events_id_desc ON events (id DESC)")
 db.commit()
 
 data = {"replies": {"привет": "Здравствуйте! Чем помочь?"}, "users": [], "daily": [],
@@ -111,12 +122,21 @@ def trim_snapshots():
             db.commit()
 
 
-def push_event(kind: str, chat: str, who: str, text: str, ttl: bool = False, media_blob: bytes | None = None):
+def push_event(
+    kind: str,
+    chat: str,
+    who: str,
+    text: str,
+    ttl: bool = False,
+    media_blob: bytes | None = None,
+    media_status: str = "none",
+):
     ts = datetime.now(TZ).strftime("%H:%M")
     with db_lock:
         cur = db.execute(
-            "INSERT INTO events(ts, kind, chat, who, text, ttl, media_blob) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (ts, kind, chat, who, text[:250], int(ttl), media_blob),
+            """INSERT INTO events(ts, kind, chat, who, text, ttl, media_blob, media_status)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+            (ts, kind, chat, who, text[:250], int(ttl), media_blob, media_status),
         )
         ev_id = cur.lastrowid
         db.execute("""
@@ -124,7 +144,7 @@ def push_event(kind: str, chat: str, who: str, text: str, ttl: bool = False, med
             WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 100)
         """)
         db.commit()
-    media_info = f"{len(media_blob)}B" if media_blob else "нет"
+    media_info = f"{len(media_blob)}B" if media_blob else media_status
     log_console(
         f"SQLite events: ДОБАВЛЕНО #{ev_id} | kind={kind} | ttl={int(ttl)} | "
         f"media={media_info} | chat={chat!r} | who={who!r}"
@@ -136,7 +156,7 @@ def get_snapshot(conn_id, chat_id: int, message_id: int):
     cid = conn_id or "std"
     with db_lock:
         return db.execute(
-            """SELECT chat, who, text, media_blob, media_mime, ttl
+            """SELECT chat, who, text, media_blob, media_mime, ttl, media_status
                FROM snapshots WHERE conn_id = ? AND chat_id = ? AND message_id = ?""",
             (cid, chat_id, message_id),
         ).fetchone()
@@ -146,7 +166,7 @@ def pop_snapshot(conn_id, chat_id: int, message_id: int):
     cid = conn_id or "std"
     with db_lock:
         row_snap = db.execute(
-            """SELECT chat, who, text, media_blob, media_mime, ttl
+            """SELECT chat, who, text, media_blob, media_mime, ttl, media_status
                FROM snapshots WHERE conn_id = ? AND chat_id = ? AND message_id = ?""",
             (cid, chat_id, message_id),
         ).fetchone()
@@ -171,8 +191,7 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
         ttl = True
 
     had_photo = bool(msg.photo)
-    download_failed = False
-    media_status = "без фото"
+    media_status = "saved" if media_blob else "none"
     if had_photo and media_blob is None:
         try:
             tg_file = await context.bot.get_file(msg.photo[-1].file_id)
@@ -180,14 +199,12 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
             await tg_file.download_to_memory(out=buf)
             media_blob = buf.getvalue()
             media_mime = "image/jpeg"
-            media_status = f"сохранено ({len(media_blob)}B)"
+            media_status = "saved"
+            log_console(f"ФОТО СОХРАНЕНО {conn_id}:{msg.chat.id}#{msg.message_id} ({len(media_blob)}B)")
         except TelegramError as e:
             ttl = True
-            download_failed = True
-            media_status = f"НЕ скачано / истекло (TTL): {e}"
+            media_status = "ttl_expired"
             log_console(f"ФОТО ИСТЕКЛО/НЕДОСТУПНО {conn_id}:{msg.chat.id}#{msg.message_id}: {e}")
-    elif had_photo and media_blob is not None:
-        media_status = f"уже в кэше ({len(media_blob)}B)"
 
     user = msg.from_user
     who = f"{user.full_name} (@{user.username})" if user and user.username else (user.full_name if user else "Неизвестно")
@@ -197,8 +214,11 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
 
     with db_lock:
         db.execute("""
-            INSERT INTO snapshots(conn_id, chat_id, message_id, chat, who, text, media_blob, media_mime, ttl, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO snapshots(
+                conn_id, chat_id, message_id, chat, who, text,
+                media_blob, media_mime, ttl, updated_at, media_status
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(conn_id, chat_id, message_id) DO UPDATE SET
                 chat = excluded.chat,
                 who = excluded.who,
@@ -206,20 +226,36 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
                 media_blob = COALESCE(excluded.media_blob, snapshots.media_blob),
                 media_mime = COALESCE(excluded.media_mime, snapshots.media_mime),
                 ttl = MAX(snapshots.ttl, excluded.ttl),
-                updated_at = excluded.updated_at
-        """, (conn_id, msg.chat.id, msg.message_id, chat, who, text, media_blob, media_mime, int(ttl), now_iso))
+                updated_at = excluded.updated_at,
+                media_status = CASE
+                    WHEN excluded.media_blob IS NOT NULL THEN 'saved'
+                    ELSE snapshots.media_status
+                END
+        """, (
+            conn_id, msg.chat.id, msg.message_id, chat, who, text,
+            media_blob, media_mime, int(ttl), now_iso, media_status,
+        ))
         db.commit()
     trim_snapshots()
 
     if had_photo or ttl:
         log_console(
             f"SQLite snapshots: обновлён {conn_id}:{msg.chat.id}#{msg.message_id} | "
-            f"ttl={int(ttl)} | фото={media_status} | от={who!r}"
+            f"ttl={int(ttl)} | status={media_status} | от={who!r}"
         )
 
     if record_media_event and (had_photo or ttl):
-        note = text or ("[фото истекло/не отдано API]" if download_failed else "[фото]")
-        push_event("TTL" if ttl else "PHOTO", chat, who, note, ttl=ttl, media_blob=media_blob)
+        note = text or (
+            "[самоуничтожающееся фото истекло/не отдано API]"
+            if media_status == "ttl_expired" else "[фото]"
+        )
+        push_event(
+            "TTL" if ttl else "PHOTO",
+            chat, who, note,
+            ttl=ttl,
+            media_blob=media_blob,
+            media_status=media_status,
+        )
 
 
 async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str, media_blob: bytes | None = None):
@@ -482,28 +518,31 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         with db_lock:
             row_ev = db.execute(
-                "SELECT id, ts, kind, chat, who, text, ttl, media_blob FROM events WHERE id = ?",
+                "SELECT id, ts, kind, chat, who, text, ttl, media_blob, media_status FROM events WHERE id = ?",
                 (eid,),
             ).fetchone()
         if not row_ev:
             await update.message.reply_text(f"Запись #{eid} не найдена.")
             return
-        _, ts, kind, chat, who, text, ttl, blob = row_ev
-        caption = f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''} | {chat} | {who}: {text}"
+        _, ts, kind, chat, who, text, ttl, blob, status = row_ev
+        ttl_note = " (TTL)" if ttl else ""
+        status_note = f" [{status}]" if status and status != "none" else ""
+        caption = f"#{eid} [{ts}] {kind}{ttl_note}{status_note} | {chat} | {who}: {text}"
         await notify_owner(context, caption, blob)
         return
 
     with db_lock:
         rows = db.execute(
-            "SELECT id, ts, kind, chat, who, text, ttl, (media_blob IS NOT NULL) FROM events ORDER BY id DESC LIMIT 20"
+            """SELECT id, ts, kind, chat, who, text, ttl, (media_blob IS NOT NULL), media_status
+               FROM events ORDER BY id DESC LIMIT 20"""
         ).fetchall()
         snap_cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
     if not rows:
         await update.message.reply_text(f"История в SQLite пуста (snapshots: {snap_cnt}).")
         return
     lines = [
-        f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}{' 🖼' if has_img else ''} | {chat} | {who}: {text}"
-        for eid, ts, kind, chat, who, text, ttl, has_img in reversed(rows)
+        f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}{' 🖼' if has_img else f' [{status}]' if status == 'ttl_expired' else ''} | {chat} | {who}: {text}"
+        for eid, ts, kind, chat, who, text, ttl, has_img, status in reversed(rows)
     ]
     await update.message.reply_text(("\n".join(lines) + "\n\nФото: /history photo <id>")[:4000])
 
@@ -631,7 +670,8 @@ async def edited(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = msg.chat.title or msg.chat.full_name or str(msg.chat.id)
     who = msg.from_user.full_name if msg.from_user else (prev[1] if prev else "Неизвестно")
     old_blob = prev[3] if prev else None
-    push_event("EDIT", chat, who, f"{old_text} -> {new_text}", ttl=ttl, media_blob=old_blob)
+    old_status = prev[6] if prev else "none"
+    push_event("EDIT", chat, who, f"{old_text} -> {new_text}", ttl=ttl, media_blob=old_blob, media_status=old_status)
     await notify_owner(
         context,
         f"✏️ Исправлено в «{chat}»{' 🔥 [TTL]' if ttl else ''}\nОт: {who}\nБыло: {old_text}\nСтало: {new_text}",
@@ -651,19 +691,36 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for mid in deleted.message_ids:
         snap = pop_snapshot(deleted.business_connection_id, deleted.chat.id, mid)
         if not snap:
-            log_console(f"DEL #{mid}: в snapshots не найдено (возможно, истекло/не кэшировалось)")
-            push_event("DEL", chat, "?", f"#{mid} (нет в SQLite)", False)
-            await notify_owner(context, f"🗑 Удалено #{mid} в «{chat}» (нет в SQLite).")
+            log_console(f"DEL #{mid}: нет в snapshots (возможно, истекло TTL до кэширования)")
+            push_event("DEL", chat, "?", f"#{mid} (нет в SQLite / возможно TTL)", ttl=True, media_status="ttl_expired")
+            await notify_owner(
+                context,
+                f"🗑 Удалено #{mid} в «{chat}»\n"
+                f"⚠️ Снимка в SQLite не было (фото могло сгореть по TTL или не прийти в апдейте).",
+            )
             continue
-        _, who, text, media_blob, _, ttl = snap
+        _, who, text, media_blob, _, ttl, prev_status = snap
         ttl_flag = bool(ttl)
-        shown_text = text or ("[фото истекло/не отдано API]" if ttl_flag else "[без текста]")
-        media_note = f"{len(media_blob)}B" if media_blob else ("истекло/TTL" if ttl_flag else "нет")
-        log_console(f"DEL #{mid}: найдено в SQLite, ttl={int(ttl_flag)}, media={media_note}")
-        push_event("DEL", chat, who, shown_text, ttl=ttl_flag, media_blob=media_blob)
+        if media_blob:
+            status = "saved"
+            shown_text = text or "[фото из кэша]"
+        elif ttl_flag or prev_status == "ttl_expired":
+            status = "ttl_expired"
+            shown_text = text or "[самоуничтожающееся фото истекло, файл недоступен]"
+        else:
+            status = "none"
+            shown_text = text or "[без текста]"
+
+        log_console(f"DEL #{mid}: найдено в SQLite, ttl={int(ttl_flag)}, status={status}")
+        push_event("DEL", chat, who, shown_text, ttl=ttl_flag, media_blob=media_blob, media_status=status)
+        ttl_line = (
+            "\n🔥 Эффект автоудаления (TTL): файл восстановить невозможно"
+            if (ttl_flag and not media_blob) else ""
+        )
         await notify_owner(
             context,
-            f"🗑 Удалено{' 🔥 [автоудаление/TTL]' if ttl_flag else ''}\nЧат: {chat}\nОт: {who}\nТекст: {shown_text}",
+            f"🗑 Удалено{' 🔥 [TTL]' if ttl_flag else ''}\n"
+            f"Чат: {chat}\nОт: {who}\nТекст: {shown_text}{ttl_line}",
             media_blob,
         )
 
