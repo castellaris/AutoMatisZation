@@ -32,32 +32,31 @@ CREATE TABLE IF NOT EXISTS kv (
 """)
 db.execute("""
 CREATE TABLE IF NOT EXISTS snapshots (
-    conn_id TEXT NOT NULL,
-    chat_id INTEGER NOT NULL,
+    conn_id    TEXT    NOT NULL,
+    chat_id    INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
-    chat TEXT NOT NULL,
-    who TEXT NOT NULL,
-    text TEXT NOT NULL,
+    chat       TEXT    NOT NULL,
+    who        TEXT    NOT NULL,
+    text       TEXT    NOT NULL,
     media_blob BLOB,
     media_mime TEXT,
-    ttl INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL,
+    ttl        INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL,
     PRIMARY KEY (conn_id, chat_id, message_id)
 )
 """)
 db.execute("""
 CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    chat TEXT NOT NULL,
-    who TEXT NOT NULL,
-    text TEXT NOT NULL,
-    ttl INTEGER NOT NULL DEFAULT 0,
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         TEXT    NOT NULL,
+    kind       TEXT    NOT NULL,
+    chat       TEXT    NOT NULL,
+    who        TEXT    NOT NULL,
+    text       TEXT    NOT NULL,
+    ttl        INTEGER NOT NULL DEFAULT 0,
     media_blob BLOB
 )
 """)
-# миграция на случай старой таблицы events без media_blob
 cols = {r[1] for r in db.execute("PRAGMA table_info(events)").fetchall()}
 if "media_blob" not in cols:
     db.execute("ALTER TABLE events ADD COLUMN media_blob BLOB")
@@ -72,6 +71,11 @@ if row:
     except json.JSONDecodeError:
         pass
 removed_log = {}  # сообщения, которые бот сам удалил из-за мута
+
+
+def log_console(msg: str):
+    ts = datetime.now(TZ).strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def save():
@@ -110,15 +114,22 @@ def trim_snapshots():
 def push_event(kind: str, chat: str, who: str, text: str, ttl: bool = False, media_blob: bytes | None = None):
     ts = datetime.now(TZ).strftime("%H:%M")
     with db_lock:
-        db.execute(
+        cur = db.execute(
             "INSERT INTO events(ts, kind, chat, who, text, ttl, media_blob) VALUES(?, ?, ?, ?, ?, ?, ?)",
             (ts, kind, chat, who, text[:250], int(ttl), media_blob),
         )
+        ev_id = cur.lastrowid
         db.execute("""
             DELETE FROM events
             WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 100)
         """)
         db.commit()
+    media_info = f"{len(media_blob)}B" if media_blob else "нет"
+    log_console(
+        f"SQLite events: ДОБАВЛЕНО #{ev_id} | kind={kind} | ttl={int(ttl)} | "
+        f"media={media_info} | chat={chat!r} | who={who!r}"
+    )
+    return ev_id
 
 
 def get_snapshot(conn_id, chat_id: int, message_id: int):
@@ -161,6 +172,7 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
 
     had_photo = bool(msg.photo)
     download_failed = False
+    media_status = "без фото"
     if had_photo and media_blob is None:
         try:
             tg_file = await context.bot.get_file(msg.photo[-1].file_id)
@@ -168,10 +180,14 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
             await tg_file.download_to_memory(out=buf)
             media_blob = buf.getvalue()
             media_mime = "image/jpeg"
+            media_status = f"сохранено ({len(media_blob)}B)"
         except TelegramError as e:
             ttl = True
             download_failed = True
-            print(f"Не удалось скачать фото {conn_id}:{msg.chat.id}:{msg.message_id}: {e}")
+            media_status = f"НЕ скачано / истекло (TTL): {e}"
+            log_console(f"ФОТО ИСТЕКЛО/НЕДОСТУПНО {conn_id}:{msg.chat.id}#{msg.message_id}: {e}")
+    elif had_photo and media_blob is not None:
+        media_status = f"уже в кэше ({len(media_blob)}B)"
 
     user = msg.from_user
     who = f"{user.full_name} (@{user.username})" if user and user.username else (user.full_name if user else "Неизвестно")
@@ -195,6 +211,12 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
         db.commit()
     trim_snapshots()
 
+    if had_photo or ttl:
+        log_console(
+            f"SQLite snapshots: обновлён {conn_id}:{msg.chat.id}#{msg.message_id} | "
+            f"ttl={int(ttl)} | фото={media_status} | от={who!r}"
+        )
+
     if record_media_event and (had_photo or ttl):
         note = text or ("[фото истекло/не отдано API]" if download_failed else "[фото]")
         push_event("TTL" if ttl else "PHOTO", chat, who, note, ttl=ttl, media_blob=media_blob)
@@ -211,7 +233,7 @@ async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str, media_blob
         else:
             await context.bot.send_message(OWNER_ID, text[:4000])
     except TelegramError as e:
-        print(f"Не удалось отправить отчёт владельцу: {e}")
+        log_console(f"Не удалось отправить отчёт владельцу: {e}")
 
 
 def args_text(update: Update) -> str:
@@ -243,7 +265,7 @@ async def delete_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await msg.delete()
     except TelegramError as e:
-        print(f"Не удалось удалить сообщение (проверьте право на удаление): {e}")
+        log_console(f"Не удалось удалить сообщение (проверьте право на удаление): {e}")
 
 
 def clean(func):
@@ -268,7 +290,7 @@ async def mute_animation(update: Update, context: ContextTypes.DEFAULT_TYPE, mut
             await asyncio.sleep(0.7)
             await sent.edit_text(frame)
     except TelegramError as e:
-        print(f"Анимация прервана: {e}")
+        log_console(f"Анимация прервана: {e}")
 
 
 # ---------- учёт участников и мут ----------
@@ -289,7 +311,7 @@ async def watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.delete()
             removed_log.setdefault(cid, deque(maxlen=20)).append(f"{user.full_name}: {content[:150]}")
         except TelegramError as e:
-            print(f"Не удалось удалить: {e}")
+            log_console(f"Не удалось удалить: {e}")
         raise ApplicationHandlerStop
 
 
@@ -361,7 +383,7 @@ async def animate(update: Update, context: ContextTypes.DEFAULT_TYPE):
             last = frame
             await asyncio.sleep(0.7)
     except TelegramError as e:
-        print(f"Анимация прервана: {e}")
+        log_console(f"Анимация прервана: {e}")
 
 
 async def repeat(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -383,7 +405,7 @@ async def repeat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 business_connection_id=update.effective_message.business_connection_id)
             await asyncio.sleep(1.5)
     except TelegramError as e:
-        print(f"Повтор прерван: {e}")
+        log_console(f"Повтор прерван: {e}")
 
 
 async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -407,7 +429,7 @@ async def broadcast(context, text):
             await context.bot.send_message(chat_id, text)
             sent += 1
         except TelegramError as e:
-            print(f"Не отправлено {chat_id}: {e}")
+            log_console(f"Не отправлено {chat_id}: {e}")
     return sent
 
 
@@ -475,8 +497,9 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rows = db.execute(
             "SELECT id, ts, kind, chat, who, text, ttl, (media_blob IS NOT NULL) FROM events ORDER BY id DESC LIMIT 20"
         ).fetchall()
+        snap_cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
     if not rows:
-        await update.message.reply_text("История в SQLite пуста.")
+        await update.message.reply_text(f"История в SQLite пуста (snapshots: {snap_cnt}).")
         return
     lines = [
         f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}{' 🖼' if has_img else ''} | {chat} | {who}: {text}"
@@ -547,11 +570,17 @@ async def auto_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def secretary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Режим секретаря: ваши команды, автоответы и учёт медиа/TTL."""
     msg = update.business_message
+    log_console(
+        f"BUSINESS_MESSAGE chat={msg.chat.id} msg={msg.message_id} "
+        f"from={msg.from_user.id if msg.from_user else None} "
+        f"photo={bool(msg.photo)} text={bool(msg.text or msg.caption)}"
+    )
     await cache_msg(msg, context, record_media_event=True)
     conn = await context.bot.get_business_connection(msg.business_connection_id)
     rights = getattr(conn, "rights", None)
     can_reply = bool(rights and rights.can_reply) if hasattr(conn, "rights") else conn.can_reply
     if OWNER_ID and conn.user.id != OWNER_ID:
+        log_console(f"Пропущено: conn.user={conn.user.id} != OWNER_ID={OWNER_ID}")
         return
     if msg.sender_business_bot:
         return
@@ -596,6 +625,7 @@ async def edited(update: Update, context: ContextTypes.DEFAULT_TYPE):
     new_text = msg.text or msg.caption or "[вложение]"
     await cache_msg(msg, context, record_media_event=False)
     if old_text == new_text:
+        log_console(f"EDIT без изменения текста: {conn_id}:{msg.chat.id}#{msg.message_id}")
         return
     ttl = bool((prev and prev[5]) or has_ttl(msg))
     chat = msg.chat.title or msg.chat.full_name or str(msg.chat.id)
@@ -614,15 +644,22 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not deleted:
         return
     chat = deleted.chat.full_name or deleted.chat.title or str(deleted.chat.id)
+    log_console(
+        f"DELETED_BUSINESS_MESSAGES chat={chat!r} conn={deleted.business_connection_id} "
+        f"ids={list(deleted.message_ids)}"
+    )
     for mid in deleted.message_ids:
         snap = pop_snapshot(deleted.business_connection_id, deleted.chat.id, mid)
         if not snap:
+            log_console(f"DEL #{mid}: в snapshots не найдено (возможно, истекло/не кэшировалось)")
             push_event("DEL", chat, "?", f"#{mid} (нет в SQLite)", False)
             await notify_owner(context, f"🗑 Удалено #{mid} в «{chat}» (нет в SQLite).")
             continue
         _, who, text, media_blob, _, ttl = snap
         ttl_flag = bool(ttl)
         shown_text = text or ("[фото истекло/не отдано API]" if ttl_flag else "[без текста]")
+        media_note = f"{len(media_blob)}B" if media_blob else ("истекло/TTL" if ttl_flag else "нет")
+        log_console(f"DEL #{mid}: найдено в SQLite, ttl={int(ttl_flag)}, media={media_note}")
         push_event("DEL", chat, who, shown_text, ttl=ttl_flag, media_blob=media_blob)
         await notify_owner(
             context,
@@ -632,10 +669,14 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
-    print(f"ОШИБКА: {type(context.error).__name__}: {context.error}")
+    log_console(f"ОШИБКА: {type(context.error).__name__}: {context.error}")
 
 
 async def check_setup(app: Application):
+    with db_lock:
+        snap_cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
+        ev_cnt = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    log_console(f"SQLite: {DB_FILE.resolve()} (snapshots={snap_cnt}, events={ev_cnt})")
     await app.bot.set_my_default_administrator_rights(ChatAdministratorRights(
         is_anonymous=False, can_manage_chat=True, can_delete_messages=True,
         can_manage_video_chats=False, can_restrict_members=False, can_promote_members=False,
@@ -679,7 +720,7 @@ def keep_awake():
             try:
                 urllib.request.urlopen(url, timeout=30).close()
             except Exception as e:
-                print(f"Пинг не прошёл: {e}")
+                log_console(f"Пинг не прошёл: {e}")
 
     threading.Thread(target=ping, daemon=True).start()
 
@@ -705,7 +746,7 @@ def main():
     app.add_handler(TypeHandler(Update, deleted_business), group=1)
     for item in data["daily"]:
         schedule_daily(app, item)
-    print("Бот запущен")
+    log_console("Бот запущен")
     app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)
 
 
