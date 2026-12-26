@@ -1,7 +1,12 @@
 import asyncio
 import json
+import os
+import threading
+import time
+import urllib.request
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from telegram import ChatAdministratorRights, Update
@@ -9,8 +14,8 @@ from telegram.error import TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, Defaults,
                           ContextTypes, MessageHandler, filters)
 
-TOKEN = "9118505038:AAH1XZXUweYskkhGq6bOErhkbSXi8H8XprI"
-OWNER_ID = 0  # узнайте командой /myid
+TOKEN = os.environ["9118505038:AAH1XZXUweYskkhGq6bOErhkbSXi8H8XprI"]  # токен задаётся в настройках, не в коде
+OWNER_ID = int(os.getenv("OWNER_ID", "8671416821"))
 TZ = timezone(timedelta(hours=5))
 FILE = Path(__file__).with_name("data.json")
 MAX_REPEAT, MAX_ANIM = 20, 40
@@ -376,7 +381,47 @@ async def check_setup(app: Application):
     print(f"Group Privacy: {'отключён' if me.can_read_all_group_messages else 'ВКЛЮЧЁН (/setprivacy → Disable)'}")
 
 
+class Health(BaseHTTPRequestHandler):
+    """Ответ для Render: веб-сервис обязан слушать порт."""
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def start_web():
+    if port := os.getenv("PORT"):  # на своём компьютере PORT не задан
+        server = ThreadingHTTPServer(("0.0.0.0", int(port)), Health)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def keep_awake():
+    """Каждые 10 минут обращается к своему адресу, чтобы Render не усыпил сервис."""
+    url = os.getenv("RENDER_EXTERNAL_URL")  # Render задаёт её сам
+    if not url:
+        return
+
+    def ping():
+        while True:
+            time.sleep(600)
+            try:
+                urllib.request.urlopen(url, timeout=30).close()
+            except Exception as e:
+                print(f"Пинг не прошёл: {e}")
+
+    threading.Thread(target=ping, daemon=True).start()
+
+
 def main():
+    start_web()
+    keep_awake()
     app = Application.builder().token(TOKEN).post_init(check_setup).defaults(Defaults(do_quote=False)).build()
     app.add_error_handler(on_error)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL, watch), group=-1)
@@ -393,7 +438,7 @@ def main():
     for item in data["daily"]:
         schedule_daily(app, item)
     print("Бот запущен")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)
 
 
 if __name__ == "__main__":
