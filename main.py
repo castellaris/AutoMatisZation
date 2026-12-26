@@ -14,7 +14,7 @@ from telegram.error import TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, Defaults,
                           ContextTypes, MessageHandler, filters)
 
-TOKEN = os.environ["9118505038:AAH1XZXUweYskkhGq6bOErhkbSXi8H8XprI"]  # токен задаётся в настройках, не в коде
+TOKEN = os.environ["BOT_TOKEN"]  # токен задаётся в настройках, не в коде
 OWNER_ID = int(os.getenv("OWNER_ID", "8671416821"))
 TZ = timezone(timedelta(hours=5))
 FILE = Path(__file__).with_name("data.json")
