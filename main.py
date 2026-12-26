@@ -1,11 +1,14 @@
 import asyncio
+import base64
 import json
 import os
 import sqlite3
+import struct
 import sys
 import threading
 import time
 import urllib.request
+import zlib
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,7 +40,12 @@ if not TOKEN:
 
 OWNER_ID = int(os.getenv("OWNER_ID", "8671416821"))
 TZ = timezone(timedelta(hours=5))
-DB_FILE = Path(__file__).with_name("bot_data.db")
+BASE_DIR = Path(__file__).resolve().parent
+DB_FILE = BASE_DIR / "bot_data.db"
+JSON_CANDIDATES = [
+    BASE_DIR / "media_import.json",
+    BASE_DIR / "bot_data.json",
+]
 MAX_REPEAT, MAX_ANIM, MAX_SNAP = 20, 40, 2000
 
 db = sqlite3.connect(DB_FILE, check_same_thread=False)
@@ -75,11 +83,13 @@ CREATE TABLE IF NOT EXISTS events (
     text         TEXT    NOT NULL,
     ttl          INTEGER NOT NULL DEFAULT 0,
     media_blob   BLOB,
+    media_mime   TEXT    NOT NULL DEFAULT 'image/png',
     media_status TEXT    NOT NULL DEFAULT 'none'
 )
 """)
 for table, col_def in (
     ("events", "media_blob BLOB"),
+    ("events", "media_mime TEXT NOT NULL DEFAULT 'image/png'"),
     ("snapshots", "media_status TEXT NOT NULL DEFAULT 'none'"),
     ("events", "media_status TEXT NOT NULL DEFAULT 'none'"),
 ):
@@ -104,7 +114,7 @@ if row:
         data.update(json.loads(row[0]))
     except json.JSONDecodeError:
         pass
-removed_log = {}  # сообщения, которые бот сам удалил из-за мута
+removed_log = {}
 
 
 def log_console(msg: str):
@@ -119,6 +129,175 @@ def save():
             (json.dumps(data, ensure_ascii=False),),
         )
         db.commit()
+
+
+def build_placeholder_png(title: str, subtitle: str, ttl: bool = True) -> bytes:
+    """Генерирует компактную PNG-карточку без внешних зависимостей."""
+    width, height = 640, 360
+    bg = (46, 18, 24) if ttl else (26, 32, 44)
+    accent = (220, 76, 65) if ttl else (76, 145, 220)
+    border = (95, 42, 48) if ttl else (54, 68, 92)
+
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter type 0
+        for x in range(width):
+            in_border = x < 12 or x >= width - 12 or y < 12 or y >= height - 12
+            in_bar = 44 <= y <= 76 and 44 <= x <= width - 44
+            in_badge = (140 <= x <= 500) and (155 <= y <= 225)
+            if in_bar:
+                r, g, b = accent
+            elif in_badge:
+                r, g, b = (32, 36, 48)
+            elif in_border:
+                r, g, b = border
+            else:
+                r, g, b = bg
+            raw.extend((r, g, b))
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack("!I", len(payload)) + tag + payload + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    meta_text = f"Event\x00{title[:70]} | {subtitle[:120]}".encode("latin-1", errors="replace")
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"tEXt", meta_text)
+        + chunk(b"IDAT", idat)
+        + chunk(b"IEND", b"")
+    )
+
+
+def decode_media_from_entry(entry: dict) -> tuple[bytes | None, str]:
+    """Извлекает байты изображения из base64, data URI или локального файла."""
+    raw_b64 = entry.get("media_base64") or entry.get("image_base64") or entry.get("blob_b64")
+    mime = entry.get("media_mime") or "image/jpeg"
+    if isinstance(raw_b64, str) and raw_b64.strip():
+        s = raw_b64.strip()
+        if s.startswith("data:") and ";base64," in s:
+            header, s = s.split(";base64,", 1)
+            mime = header.removeprefix("data:") or mime
+        try:
+            blob = base64.b64decode(s, validate=False)
+            if blob:
+                return blob, mime
+        except Exception as e:
+            log_console(f"JSON base64 decode error: {e}")
+
+    path_val = entry.get("media_path") or entry.get("file_path")
+    if isinstance(path_val, str) and path_val.strip():
+        p = Path(path_val)
+        if not p.is_absolute():
+            p = BASE_DIR / p
+        if p.exists() and p.is_file():
+            ext = p.suffix.lower()
+            detected_mime = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/jpeg"
+            return p.read_bytes(), detected_mime
+
+    return None, mime
+
+
+def import_json_to_sqlite(json_path: Path | None = None) -> dict:
+    """Переносит записи и медиа из JSON в SQLite (snapshots и events)."""
+    targets = [json_path] if json_path else JSON_CANDIDATES
+    imported_events = 0
+    imported_snapshots = 0
+    used_files = []
+
+    for path in targets:
+        if not path or not path.exists():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            log_console(f"JSON import skipped ({path.name}): {e}")
+            continue
+
+        used_files.append(path.name)
+        entries = payload if isinstance(payload, list) else payload.get("events", [])
+        snap_entries = [] if isinstance(payload, list) else payload.get("snapshots", [])
+
+        with db_lock:
+            for item in snap_entries:
+                if not isinstance(item, dict):
+                    continue
+                conn_id = str(item.get("conn_id") or "json")
+                chat_id = int(item.get("chat_id") or 0)
+                msg_id = int(item.get("message_id") or 0)
+                chat = str(item.get("chat") or chat_id)
+                who = str(item.get("who") or "JSON")
+                text = str(item.get("text") or "")
+                ttl = int(bool(item.get("ttl")))
+                blob, mime = decode_media_from_entry(item)
+                status = "saved" if blob else ("ttl_expired" if ttl else str(item.get("media_status") or "none"))
+                now_iso = str(item.get("updated_at") or datetime.now(TZ).isoformat(timespec="seconds"))
+                db.execute(
+                    """
+                    INSERT INTO snapshots(
+                        conn_id, chat_id, message_id, chat, who, text,
+                        media_blob, media_mime, ttl, updated_at, media_status
+                    )
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(conn_id, chat_id, message_id) DO UPDATE SET
+                        chat = excluded.chat,
+                        who = excluded.who,
+                        text = excluded.text,
+                        media_blob = COALESCE(excluded.media_blob, snapshots.media_blob),
+                        media_mime = COALESCE(excluded.media_mime, snapshots.media_mime),
+                        ttl = MAX(snapshots.ttl, excluded.ttl),
+                        updated_at = excluded.updated_at,
+                        media_status = CASE
+                            WHEN excluded.media_blob IS NOT NULL THEN 'saved'
+                            ELSE excluded.media_status
+                        END
+                    """,
+                    (conn_id, chat_id, msg_id, chat, who, text, blob, mime, ttl, now_iso, status),
+                )
+                imported_snapshots += 1
+
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                ts = str(item.get("ts") or datetime.now(TZ).strftime("%H:%M"))
+                kind = str(item.get("kind") or "TTL")
+                chat = str(item.get("chat") or "JSON")
+                who = str(item.get("who") or "Неизвестно")
+                text = str(item.get("text") or "[исчезнувшее фото]")
+                ttl = bool(item.get("ttl", True))
+                blob, mime = decode_media_from_entry(item)
+                if blob:
+                    status = "saved"
+                else:
+                    status = "ttl_expired" if ttl else "placeholder"
+                    blob = build_placeholder_png(
+                        f"{kind} {'TTL' if ttl else 'MEDIA'}",
+                        f"{chat} | {who} | {text}",
+                        ttl=ttl,
+                    )
+                    mime = "image/png"
+                db.execute(
+                    """
+                    INSERT INTO events(ts, kind, chat, who, text, ttl, media_blob, media_mime, media_status)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts, kind, chat, who, text[:250], int(ttl), blob, mime, status),
+                )
+                imported_events += 1
+            db.commit()
+
+    if imported_events or imported_snapshots:
+        log_console(
+            f"JSON -> SQLite: импортировано events={imported_events}, "
+            f"snapshots={imported_snapshots} из {used_files}"
+        )
+    return {
+        "files": used_files,
+        "events": imported_events,
+        "snapshots": imported_snapshots,
+    }
 
 
 def has_ttl(msg) -> bool:
@@ -157,14 +336,30 @@ def push_event(
     text: str,
     ttl: bool = False,
     media_blob: bytes | None = None,
+    media_mime: str = "image/png",
     media_status: str = "none",
+    ensure_image_for_ttl: bool = True,
 ):
     ts = datetime.now(TZ).strftime("%H:%M")
+    final_blob = media_blob
+    final_mime = media_mime
+    final_status = media_status
+
+    if final_blob is None and ensure_image_for_ttl and (ttl or kind in ("TTL", "TTL_MISS", "PHOTO")):
+        final_blob = build_placeholder_png(
+            f"{kind} {'TTL' if ttl else 'MEDIA'}",
+            f"{chat} | {who} | {text}",
+            ttl=ttl,
+        )
+        final_mime = "image/png"
+        if final_status == "none":
+            final_status = "ttl_expired" if ttl else "placeholder"
+
     with db_lock:
         cur = db.execute(
-            """INSERT INTO events(ts, kind, chat, who, text, ttl, media_blob, media_status)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
-            (ts, kind, chat, who, text[:250], int(ttl), media_blob, media_status),
+            """INSERT INTO events(ts, kind, chat, who, text, ttl, media_blob, media_mime, media_status)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (ts, kind, chat, who, text[:250], int(ttl), final_blob, final_mime, final_status),
         )
         ev_id = cur.lastrowid
         db.execute("""
@@ -172,12 +367,13 @@ def push_event(
             WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 100)
         """)
         db.commit()
-    media_info = f"{len(media_blob)}B" if media_blob else media_status
+
+    media_info = f"{len(final_blob)}B ({final_mime})" if final_blob else final_status
     log_console(
         f"SQLite events: ДОБАВЛЕНО #{ev_id} | kind={kind} | ttl={int(ttl)} | "
         f"media={media_info} | chat={chat!r} | who={who!r}"
     )
-    return ev_id
+    return ev_id, final_blob, final_mime
 
 
 def get_snapshot(conn_id, chat_id: int, message_id: int):
@@ -213,7 +409,7 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
     conn_id = getattr(msg, "business_connection_id", None) or "std"
     prev = get_snapshot(conn_id, msg.chat.id, msg.message_id)
     media_blob = prev[3] if prev else None
-    media_mime = prev[4] if prev else None
+    media_mime = (prev[4] if prev else None) or "image/jpeg"
     ttl = bool(prev[5]) if prev else False
     if has_ttl(msg):
         ttl = True
@@ -302,19 +498,27 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event:
             note,
             ttl=ttl,
             media_blob=media_blob,
+            media_mime=media_mime,
             media_status=media_status,
         )
 
 
-async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str, media_blob: bytes | None = None):
+async def notify_owner(
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    media_blob: bytes | None = None,
+    media_mime: str = "image/png",
+):
     if not OWNER_ID:
         return
     try:
         if media_blob:
+            ext = "png" if "png" in media_mime else "webp" if "webp" in media_mime else "jpg"
+            filename = f"snapshot.{ext}"
             bio = BytesIO(media_blob)
-            bio.name = "snapshot.jpg"
+            bio.name = filename
             await context.bot.send_photo(
-                OWNER_ID, InputFile(bio, filename="snapshot.jpg"), caption=text[:1024]
+                OWNER_ID, InputFile(bio, filename=filename), caption=text[:1024]
             )
         else:
             await context.bot.send_message(OWNER_ID, text[:4000])
@@ -342,7 +546,6 @@ async def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     return member.status in ("administrator", "creator")
 
 
-# ---------- удаление команды и анимация мута ----------
 async def delete_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     try:
@@ -355,20 +558,18 @@ async def delete_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def clean(func):
-    """Сначала удаляет команду, затем выполняет её."""
-
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await delete_message(update, context)
         await func(update, context)
-
     return wrapper
 
 
 async def mute_animation(update: Update, context: ContextTypes.DEFAULT_TYPE, muting: bool):
-    if muting:
-        frames = ["🔊 Включаю мут ▰▱▱", "🔉 Включаю мут ▰▰▱", "🔈 Включаю мут ▰▰▰", "🔇 Мут включён"]
-    else:
-        frames = ["🔇 Снимаю мут ▰▱▱", "🔈 Снимаю мут ▰▰▱", "🔉 Снимаю мут ▰▰▰", "🔊 Мут снят"]
+    frames = (
+        ["🔊 Включаю мут ▰▱▱", "🔉 Включаю мут ▰▰▱", "🔈 Включаю мут ▰▰▰", "🔇 Мут включён"]
+        if muting
+        else ["🔇 Снимаю мут ▰▱▱", "🔈 Снимаю мут ▰▰▱", "🔉 Снимаю мут ▰▰▰", "🔊 Мут снят"]
+    )
     msg = update.effective_message
     try:
         sent = await context.bot.send_message(
@@ -383,7 +584,6 @@ async def mute_animation(update: Update, context: ContextTypes.DEFAULT_TYPE, mut
         log_console(f"Анимация прервана: {e}")
 
 
-# ---------- учёт участников и мут ----------
 async def watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, user = update.effective_message, update.effective_user
     cid = str(update.effective_chat.id)
@@ -411,7 +611,6 @@ async def moderation(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Только для админов группы.")
         return
     cid, cmd = str(chat.id), command(update)
-
     if cmd == "log":
         text = "\n".join(removed_log.get(cid, [])) or "Удалённых из-за мута нет."
         try:
@@ -419,7 +618,6 @@ async def moderation(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except TelegramError:
             await msg.reply_text("Сначала напишите боту /start в личке.")
         return
-
     target = None
     reply = msg.reply_to_message
     if reply and reply.from_user and not reply.sender_chat:
@@ -433,7 +631,6 @@ async def moderation(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not target:
         await msg.reply_text("Ответьте командой на сообщение или укажите @username того, кто уже писал.")
         return
-
     muted = data["muted"].setdefault(cid, [])
     if cmd == "mute":
         member = await context.bot.get_chat_member(chat.id, target)
@@ -442,14 +639,12 @@ async def moderation(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if target not in muted:
             muted.append(target)
-    else:
-        if target in muted:
-            muted.remove(target)
+    elif target in muted:
+        muted.remove(target)
     save()
     await mute_animation(update, context, cmd == "mute")
 
 
-# ---------- анимация, повторы, отметка всех ----------
 async def animate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text, mode = args_text(update), command(update)
     if not text or len(text) > MAX_ANIM:
@@ -519,7 +714,6 @@ async def tag_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.sleep(1.5)
 
 
-# ---------- прежние функции ----------
 async def broadcast(context, text):
     sent = 0
     for chat_id in data["users"]:
@@ -551,7 +745,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "/ltr, /rtl, /both текст – анимация\n/repeat 5 текст – повтор\n"
         "/mute, /unmute @username (или ответом)\n/log – что удалено мутом\n"
-        "/history [photo <id>] – история и фото из SQLite\n"
+        "/history [photo <id>] – история и картинка из SQLite\n"
+        "/import_json [имя_файла.json] – перенести JSON в SQLite\n"
         "/all текст – отметить участников\n/remind 10 текст\n/stop – отписаться\n\n"
         "Владельцу: /add слово | ответ, /del, /list, /send, /daily 09:00 текст, /cleardaily"
     )
@@ -568,6 +763,21 @@ async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Ваш ID: {update.effective_user.id}")
 
 
+async def import_json_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        await update.message.reply_text("Команда только для владельца.")
+        return
+    arg = args_text(update)
+    target = Path(arg) if arg else None
+    if target and not target.is_absolute():
+        target = BASE_DIR / target
+    res = import_json_to_sqlite(target)
+    await update.message.reply_text(
+        f"Импорт завершён: files={res['files'] or 'не найдены'}, "
+        f"events={res['events']}, snapshots={res['snapshots']}"
+    )
+
+
 async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         await update.message.reply_text("Команда только для владельца.")
@@ -581,17 +791,19 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         with db_lock:
             row_ev = db.execute(
-                "SELECT id, ts, kind, chat, who, text, ttl, media_blob, media_status FROM events WHERE id = ?",
+                """SELECT id, ts, kind, chat, who, text, ttl, media_blob, media_mime, media_status
+                   FROM events WHERE id = ?""",
                 (eid,),
             ).fetchone()
         if not row_ev:
             await update.message.reply_text(f"Запись #{eid} не найдена.")
             return
-        _, ts, kind, chat, who, text, ttl, blob, status = row_ev
-        ttl_note = " (TTL)" if ttl else ""
-        status_note = f" [{status}]" if status and status != "none" else ""
-        caption = f"#{eid} [{ts}] {kind}{ttl_note}{status_note} | {chat} | {who}: {text}"
-        await notify_owner(context, caption, blob)
+        _, ts, kind, chat, who, text, ttl, blob, mime, status = row_ev
+        if not blob:
+            blob = build_placeholder_png(f"{kind} #{eid}", f"{chat} | {who} | {text}", ttl=bool(ttl))
+            mime = "image/png"
+        caption = f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''} [{status}] | {chat} | {who}: {text}"
+        await notify_owner(context, caption, blob, mime or "image/png")
         return
 
     with db_lock:
@@ -608,11 +820,11 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     lines = [
         f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}"
-        f"{' 🖼' if has_img else f' [{status}]' if status == 'ttl_expired' else ''}"
+        f"{' 🖼' if has_img else f' [{status}]'}"
         f" | {chat} | {who}: {text}"
         for eid, ts, kind, chat, who, text, ttl, has_img, status in reversed(rows)
     ]
-    await update.message.reply_text(("\n".join(lines) + "\n\nФото: /history photo <id>")[:4000])
+    await update.message.reply_text(("\n".join(lines) + "\n\nКартинка: /history photo <id>")[:4000])
 
 
 async def remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -675,7 +887,6 @@ async def auto_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def secretary(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Режим секретаря: ваши команды, автоответы и учёт медиа/TTL."""
     msg = update.business_message
     raw_keys = sorted(update.to_dict().keys()) if hasattr(update, "to_dict") else []
     log_console(
@@ -688,7 +899,6 @@ async def secretary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rights = getattr(conn, "rights", None)
     can_reply = bool(rights and rights.can_reply) if hasattr(conn, "rights") else conn.can_reply
     if OWNER_ID and conn.user.id != OWNER_ID:
-        log_console(f"Пропущено: conn.user={conn.user.id} != OWNER_ID={OWNER_ID}")
         return
     if msg.sender_business_bot:
         return
@@ -697,9 +907,7 @@ async def secretary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.from_user.id != conn.user.id and msg.from_user.id in muted:
         await delete_message(update, context)
         return
-    if not msg.text:
-        return
-    if not can_reply:
+    if not msg.text or not can_reply:
         return
     if msg.from_user.id == conn.user.id:
         if not msg.text.startswith("/"):
@@ -722,7 +930,6 @@ async def secretary(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
 
-# ---------- правки и удаления из SQLite ----------
 async def edited(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.edited_message or update.edited_business_message
     if not msg:
@@ -733,27 +940,30 @@ async def edited(update: Update, context: ContextTypes.DEFAULT_TYPE):
     new_text = msg.text or msg.caption or "[вложение]"
     await cache_msg(msg, context, record_media_event=False)
     if old_text == new_text:
-        log_console(f"EDIT без изменения текста: {conn_id}:{msg.chat.id}#{msg.message_id}")
         return
     ttl = bool((prev and prev[5]) or has_ttl(msg))
     chat = msg.chat.title or msg.chat.full_name or str(msg.chat.id)
     who = msg.from_user.full_name if msg.from_user else (prev[1] if prev else "Неизвестно")
     old_blob = prev[3] if prev else None
+    old_mime = (prev[4] if prev else None) or "image/jpeg"
     old_status = prev[6] if prev else "none"
-    push_event(
+    ev_id, blob, mime = push_event(
         "EDIT",
         chat,
         who,
         f"{old_text} -> {new_text}",
         ttl=ttl,
         media_blob=old_blob,
+        media_mime=old_mime,
         media_status=old_status,
+        ensure_image_for_ttl=False,
     )
     await notify_owner(
         context,
-        f"✏️ Исправлено в «{chat}»{' 🔥 [TTL]' if ttl else ''}\n"
+        f"✏️ #{ev_id} Исправлено в «{chat}»{' 🔥 [TTL]' if ttl else ''}\n"
         f"От: {who}\nБыло: {old_text}\nСтало: {new_text}",
         old_blob,
+        mime,
     )
 
 
@@ -770,22 +980,24 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for mid in deleted.message_ids:
         snap = pop_snapshot(deleted.business_connection_id, deleted.chat.id, mid)
         if not snap:
-            log_console(f"DEL #{mid}: нет в snapshots (TTL_MISS — возможно, истекло до кэширования)")
-            push_event(
+            ev_id, blob, mime = push_event(
                 "TTL_MISS",
                 chat,
                 "?",
                 f"#{mid} (нет в SQLite / возможно TTL)",
                 ttl=True,
                 media_status="ttl_expired",
+                ensure_image_for_ttl=True,
             )
             await notify_owner(
                 context,
-                f"🗑 Удалено #{mid} в «{chat}»\n"
-                f"⚠️ Снимка в SQLite не было (фото могло сгореть по TTL или не прийти в апдейте).",
+                f"🗑 #{ev_id} Удалено #{mid} в «{chat}»\n"
+                f"⚠️ Снимка в SQLite не было — приложена заглушка TTL.",
+                blob,
+                mime,
             )
             continue
-        _, who, text, media_blob, _, ttl, prev_status = snap
+        _, who, text, media_blob, media_mime, ttl, prev_status = snap
         ttl_flag = bool(ttl)
         if media_blob:
             status = "saved"
@@ -796,19 +1008,23 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             status = "none"
             shown_text = text or "[без текста]"
-
-        log_console(f"DEL #{mid}: найдено в SQLite, ttl={int(ttl_flag)}, status={status}")
-        push_event("DEL", chat, who, shown_text, ttl=ttl_flag, media_blob=media_blob, media_status=status)
-        ttl_line = (
-            "\n🔥 Эффект автоудаления (TTL): файл восстановить невозможно"
-            if (ttl_flag and not media_blob)
-            else ""
+        ev_id, blob, mime = push_event(
+            "DEL",
+            chat,
+            who,
+            shown_text,
+            ttl=ttl_flag,
+            media_blob=media_blob,
+            media_mime=media_mime or "image/jpeg",
+            media_status=status,
+            ensure_image_for_ttl=ttl_flag,
         )
         await notify_owner(
             context,
-            f"🗑 Удалено{' 🔥 [TTL]' if ttl_flag else ''}\n"
-            f"Чат: {chat}\nОт: {who}\nТекст: {shown_text}{ttl_line}",
-            media_blob,
+            f"🗑 #{ev_id} Удалено{' 🔥 [TTL]' if ttl_flag else ''}\n"
+            f"Чат: {chat}\nОт: {who}\nТекст: {shown_text}",
+            blob,
+            mime,
         )
 
 
@@ -817,6 +1033,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def check_setup(app: Application):
+    import_json_to_sqlite()
     with db_lock:
         snap_cnt = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
         ev_cnt = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
@@ -834,8 +1051,6 @@ async def check_setup(app: Application):
 
 
 class Health(BaseHTTPRequestHandler):
-    """Ответ для Render: веб-сервис обязан слушать порт."""
-
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
@@ -889,6 +1104,7 @@ def main():
         (["stop"], stop),
         (["myid"], myid),
         (["history"], history_cmd),
+        (["import_json", "sync_json"], import_json_cmd),
         (["remind"], remind),
         (["mute", "unmute", "log"], moderation),
         (["add", "del", "list", "send", "daily", "cleardaily"], owner),
