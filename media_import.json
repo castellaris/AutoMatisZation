@@ -1,0 +1,13 @@
+{
+  "events": [
+    {
+      "ts": "00:35",
+      "kind": "TTL",
+      "chat": "Tw1ncque",
+      "who": "Tw1ncque",
+      "text": "Истекшее фото",
+      "ttl": true,
+      "media_base64": "data:image/png;base64,..."
+    }
+  ]
+}
