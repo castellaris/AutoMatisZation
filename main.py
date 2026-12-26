@@ -53,9 +53,14 @@ CREATE TABLE IF NOT EXISTS events (
     chat TEXT NOT NULL,
     who TEXT NOT NULL,
     text TEXT NOT NULL,
-    ttl INTEGER NOT NULL DEFAULT 0
+    ttl INTEGER NOT NULL DEFAULT 0,
+    media_blob BLOB
 )
 """)
+# миграция на случай старой таблицы events без media_blob
+cols = {r[1] for r in db.execute("PRAGMA table_info(events)").fetchall()}
+if "media_blob" not in cols:
+    db.execute("ALTER TABLE events ADD COLUMN media_blob BLOB")
 db.commit()
 
 data = {"replies": {"привет": "Здравствуйте! Чем помочь?"}, "users": [], "daily": [],
@@ -102,12 +107,12 @@ def trim_snapshots():
             db.commit()
 
 
-def push_event(kind: str, chat: str, who: str, text: str, ttl: bool = False):
+def push_event(kind: str, chat: str, who: str, text: str, ttl: bool = False, media_blob: bytes | None = None):
     ts = datetime.now(TZ).strftime("%H:%M")
     with db_lock:
         db.execute(
-            "INSERT INTO events(ts, kind, chat, who, text, ttl) VALUES(?, ?, ?, ?, ?, ?)",
-            (ts, kind, chat, who, text[:250], int(ttl)),
+            "INSERT INTO events(ts, kind, chat, who, text, ttl, media_blob) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (ts, kind, chat, who, text[:250], int(ttl), media_blob),
         )
         db.execute("""
             DELETE FROM events
@@ -143,7 +148,7 @@ def pop_snapshot(conn_id, chat_id: int, message_id: int):
         return row_snap
 
 
-async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE):
+async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE, record_media_event: bool = False):
     if not msg:
         return
     conn_id = getattr(msg, "business_connection_id", None) or "std"
@@ -154,7 +159,9 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE):
     if has_ttl(msg):
         ttl = True
 
-    if msg.photo and media_blob is None:
+    had_photo = bool(msg.photo)
+    download_failed = False
+    if had_photo and media_blob is None:
         try:
             tg_file = await context.bot.get_file(msg.photo[-1].file_id)
             buf = BytesIO()
@@ -163,6 +170,7 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE):
             media_mime = "image/jpeg"
         except TelegramError as e:
             ttl = True
+            download_failed = True
             print(f"Не удалось скачать фото {conn_id}:{msg.chat.id}:{msg.message_id}: {e}")
 
     user = msg.from_user
@@ -186,6 +194,10 @@ async def cache_msg(msg, context: ContextTypes.DEFAULT_TYPE):
         """, (conn_id, msg.chat.id, msg.message_id, chat, who, text, media_blob, media_mime, int(ttl), now_iso))
         db.commit()
     trim_snapshots()
+
+    if record_media_event and (had_photo or ttl):
+        note = text or ("[фото истекло/не отдано API]" if download_failed else "[фото]")
+        push_event("TTL" if ttl else "PHOTO", chat, who, note, ttl=ttl, media_blob=media_blob)
 
 
 async def notify_owner(context: ContextTypes.DEFAULT_TYPE, text: str, media_blob: bytes | None = None):
@@ -265,7 +277,7 @@ async def watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if msg.sender_chat or not user or user.is_bot:
         return
-    await cache_msg(msg, context)
+    await cache_msg(msg, context, record_media_event=True)
     members = data["members"].setdefault(cid, {})
     name = user.username or ""
     if members.get(str(user.id)) != name:
@@ -419,7 +431,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "/ltr, /rtl, /both текст – анимация\n/repeat 5 текст – повтор\n"
         "/mute, /unmute @username (или ответом)\n/log – что удалено мутом\n"
-        "/history – последние правки и удаления (SQLite)\n"
+        "/history [photo <id>] – история и фото из SQLite\n"
         "/all текст – отметить участников\n/remind 10 текст\n/stop – отписаться\n\n"
         "Владельцу: /add слово | ответ, /del, /list, /send, /daily 09:00 текст, /cleardaily")
 
@@ -439,18 +451,38 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         await update.message.reply_text("Команда только для владельца.")
         return
+    arg = args_text(update).lower()
+    if arg.startswith("photo "):
+        try:
+            eid = int(arg.split()[1])
+        except (IndexError, ValueError):
+            await update.message.reply_text("Пример: /history photo 12")
+            return
+        with db_lock:
+            row_ev = db.execute(
+                "SELECT id, ts, kind, chat, who, text, ttl, media_blob FROM events WHERE id = ?",
+                (eid,),
+            ).fetchone()
+        if not row_ev:
+            await update.message.reply_text(f"Запись #{eid} не найдена.")
+            return
+        _, ts, kind, chat, who, text, ttl, blob = row_ev
+        caption = f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''} | {chat} | {who}: {text}"
+        await notify_owner(context, caption, blob)
+        return
+
     with db_lock:
         rows = db.execute(
-            "SELECT ts, kind, chat, who, text, ttl FROM events ORDER BY id DESC LIMIT 20"
+            "SELECT id, ts, kind, chat, who, text, ttl, (media_blob IS NOT NULL) FROM events ORDER BY id DESC LIMIT 20"
         ).fetchall()
     if not rows:
         await update.message.reply_text("История в SQLite пуста.")
         return
     lines = [
-        f"[{ts}] {kind}{' (TTL)' if ttl else ''} | {chat} | {who}: {text}"
-        for ts, kind, chat, who, text, ttl in reversed(rows)
+        f"#{eid} [{ts}] {kind}{' (TTL)' if ttl else ''}{' 🖼' if has_img else ''} | {chat} | {who}: {text}"
+        for eid, ts, kind, chat, who, text, ttl, has_img in reversed(rows)
     ]
-    await update.message.reply_text("\n".join(lines)[:4000])
+    await update.message.reply_text(("\n".join(lines) + "\n\nФото: /history photo <id>")[:4000])
 
 
 async def remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -502,7 +534,7 @@ async def owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def auto_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await cache_msg(update.message, context)
+    await cache_msg(update.message, context, record_media_event=True)
     text = (update.message.text or "").casefold()
     for key, reply in data["replies"].items():
         if key in text:
@@ -513,9 +545,9 @@ async def auto_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def secretary(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Режим секретаря: ваши команды и автоответы в личных чатах."""
+    """Режим секретаря: ваши команды, автоответы и учёт медиа/TTL."""
     msg = update.business_message
-    await cache_msg(msg, context)
+    await cache_msg(msg, context, record_media_event=True)
     conn = await context.bot.get_business_connection(msg.business_connection_id)
     rights = getattr(conn, "rights", None)
     can_reply = bool(rights and rights.can_reply) if hasattr(conn, "rights") else conn.can_reply
@@ -562,17 +594,18 @@ async def edited(update: Update, context: ContextTypes.DEFAULT_TYPE):
     prev = get_snapshot(conn_id, msg.chat.id, msg.message_id)
     old_text = (prev[2] if prev else "") or "[нет текста/кэша]"
     new_text = msg.text or msg.caption or "[вложение]"
-    await cache_msg(msg, context)
+    await cache_msg(msg, context, record_media_event=False)
     if old_text == new_text:
         return
     ttl = bool((prev and prev[5]) or has_ttl(msg))
     chat = msg.chat.title or msg.chat.full_name or str(msg.chat.id)
     who = msg.from_user.full_name if msg.from_user else (prev[1] if prev else "Неизвестно")
-    push_event("EDIT", chat, who, f"{old_text} -> {new_text}", ttl)
+    old_blob = prev[3] if prev else None
+    push_event("EDIT", chat, who, f"{old_text} -> {new_text}", ttl=ttl, media_blob=old_blob)
     await notify_owner(
         context,
         f"✏️ Исправлено в «{chat}»{' 🔥 [TTL]' if ttl else ''}\nОт: {who}\nБыло: {old_text}\nСтало: {new_text}",
-        prev[3] if prev else None,
+        old_blob,
     )
 
 
@@ -589,8 +622,8 @@ async def deleted_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
             continue
         _, who, text, media_blob, _, ttl = snap
         ttl_flag = bool(ttl)
-        shown_text = text or ("[фото истекло/не скачано]" if ttl_flag else "[без текста]")
-        push_event("DEL", chat, who, shown_text, ttl_flag)
+        shown_text = text or ("[фото истекло/не отдано API]" if ttl_flag else "[без текста]")
+        push_event("DEL", chat, who, shown_text, ttl=ttl_flag, media_blob=media_blob)
         await notify_owner(
             context,
             f"🗑 Удалено{' 🔥 [автоудаление/TTL]' if ttl_flag else ''}\nЧат: {chat}\nОт: {who}\nТекст: {shown_text}",
